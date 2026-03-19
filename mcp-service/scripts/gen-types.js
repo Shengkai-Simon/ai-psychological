@@ -12,5 +12,12 @@ const output = execSync(
 );
 
 const outputPath = path.join(__dirname, '../src/types/database.ts');
-fs.writeFileSync(outputPath, output, { encoding: 'utf8' });
+// Write as UTF-8 without BOM — important for Windows environments
+fs.writeFileSync(outputPath, output, { encoding: 'utf8', flag: 'w' });
+// Verify no BOM was written
+const buf = fs.readFileSync(outputPath);
+if (buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
+  fs.writeFileSync(outputPath, buf.slice(3), { flag: 'w' });
+  console.log('✓ BOM removed');
+}
 console.log('✓ Types generated and saved as UTF-8 →', outputPath);

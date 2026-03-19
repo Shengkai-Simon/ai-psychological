@@ -1,4 +1,5 @@
 import { GoogleGenerativeAI, HarmBlockThreshold, HarmCategory } from '@google/generative-ai';
+import type { Json } from '../types/database';
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
@@ -16,7 +17,7 @@ const safetySettings = [
  * @param prompt - The detailed prompt containing user data and instructions.
  * @returns A JSON object containing the AI's analysis.
  */
-export const getAiAnalysis = async (prompt: string): Promise<Record<string, unknown>> => {
+export const getAiAnalysis = async (prompt: string): Promise<Json> => {
     console.log(`[Gemini Service] Sending analysis prompt to Gemini API.`);
     try {
         const model = genAI.getGenerativeModel({

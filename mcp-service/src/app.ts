@@ -1,4 +1,5 @@
 import express, { Application, Request, Response } from 'express';
+import cors from 'cors';
 import 'dotenv/config';
 
 import surveyRoutes from './api/survey.routes';
@@ -8,6 +9,10 @@ import { ResponseHandler } from './utils/response.util';
 const app: Application = express();
 const PORT = process.env.PORT || 3000;
 
+app.use(cors({
+    origin: process.env.ALLOWED_ORIGIN || '*',
+    methods: ['GET', 'POST'],
+}));
 app.use(express.json());
 
 // This public health check endpoint
