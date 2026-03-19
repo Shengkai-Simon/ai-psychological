@@ -57,7 +57,7 @@ const getRelevantKnowledge = async (
         const embedding = await getEmbedding(queryText);
 
         const { data: chunks, error } = await supabase.rpc('match_knowledge', {
-            query_embedding: embedding,
+            query_embedding: embedding as unknown as string,
             match_count: 5,
         });
 
@@ -226,7 +226,7 @@ export const generateReport = async (sessionId: string): Promise<void> => {
                     .from('reports')
                     .insert({
                         survey_session_id: sessionId,
-                        content: aiResponseJson as Record<string, unknown>,
+                        content: aiResponseJson,
                     });
 
                 if (insertError) {
