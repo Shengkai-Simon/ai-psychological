@@ -1,5 +1,4 @@
 import { GoogleGenerativeAI, HarmBlockThreshold, HarmCategory } from '@google/generative-ai';
-import { Prisma } from '@prisma/client';
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
@@ -17,11 +16,11 @@ const safetySettings = [
  * @param prompt - The detailed prompt containing user data and instructions.
  * @returns A JSON object containing the AI's analysis.
  */
-export const getAiAnalysis = async (prompt: string): Promise<Prisma.JsonValue> => {
+export const getAiAnalysis = async (prompt: string): Promise<Record<string, unknown>> => {
     console.log(`[Gemini Service] Sending analysis prompt to Gemini API.`);
     try {
         const model = genAI.getGenerativeModel({
-            model: 'gemini-1.5-flash',
+            model: 'gemini-2.5-flash',
             generationConfig: {
                 responseMimeType: "application/json",
             },

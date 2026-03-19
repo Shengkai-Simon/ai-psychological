@@ -14,7 +14,7 @@ const errorHandler = (
     res: Response,
     next: NextFunction
 ): void => {
-    console.error('[Global Error Handler]:', err.stack);
+    console.error('[Global Error Handler]:', err.message);
 
     // Check if a custom status code is attached to the error
     const statusCode = err.statusCode || 500;
