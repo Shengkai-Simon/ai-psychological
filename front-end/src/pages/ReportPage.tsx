@@ -1,22 +1,16 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
-  Bar,
-  BarChart,
   CartesianGrid,
   PolarAngleAxis,
   PolarRadiusAxis,
   Radar,
   RadarChart,
-  XAxis,
-  YAxis,
 } from "recharts";
 import {
   ChartContainer,
   ChartTooltip,
   ChartTooltipContent,
-  ChartLegend,
-  ChartLegendContent,
   type ChartConfig,
 } from "@/components/ui/chart";
 import { Button } from "@/components/ui/button";
@@ -30,42 +24,16 @@ import {
 import { useTheme } from "@/contexts/ThemeProvider.tsx";
 import { useSurveySession } from "@/hooks/useSurveySession";
 import { getReport } from "@/services/api";
+import { supabase } from "@/lib/supabase";
 import { Loader2 } from "lucide-react";
 
-const radarData = [
-  { subject: "Emotional Stability", child: 8, parent: 6, fullMark: 10 },
-  { subject: "Social Skills", child: 7, parent: 9, fullMark: 10 },
-  { subject: "Creativity", child: 9, parent: 7, fullMark: 10 },
-  { subject: "Problem Solving", child: 6, parent: 8, fullMark: 10 },
-  { subject: "Resilience", child: 8, parent: 7, fullMark: 10 },
-];
-
-const barData = [
-  { name: "Week 1", child: 7, parent: 8 },
-  { name: "Week 2", child: 6, parent: 7 },
-  { name: "Week 3", child: 8, parent: 9 },
-  { name: "Week 4", child: 9, parent: 8 },
-];
-
-const chartConfig = {
-  child: {
-    label: "Child",
-    color: "var(--primary)",
-  },
-  parent: {
-    label: "Parent",
-    color: "var(--secondary)",
-  },
-} satisfies ChartConfig;
-
-// Define the structure of the report content
 interface ReportContent {
   multiPerspectiveAnalysis: {
     summary: string;
     keyDifferences: Array<{
       topic: string;
       childsPerspective: string;
-      parentsPerspective:string;
+      parentsPerspective: string;
       implication: string;
     }>;
   };
@@ -91,16 +59,18 @@ const StatusIndicator = ({ status, error }: { status: string; error?: string | n
     <Card className="max-w-md">
       <CardHeader>
         <CardTitle className="flex items-center justify-center gap-2">
-          {status !== 'FAILED' && <Loader2 className="animate-spin" />}
-          {status === 'PENDING' && "Waiting for all participants..."}
-          {status === 'PROCESSING' && "Analyzing responses..."}
-          {status === 'FAILED' && "Report Generation Failed"}
+          {status !== "FAILED" && <Loader2 className="animate-spin" />}
+          {status === "PENDING" && "Waiting for all participants..."}
+          {status === "PROCESSING" && "Analyzing responses..."}
+          {status === "FAILED" && "Report Generation Failed"}
         </CardTitle>
       </CardHeader>
       <CardContent>
         <p className="text-muted-foreground">
-          {status === 'FAILED'
+          {status === "FAILED"
             ? error || "Something went wrong. Please try starting a new survey."
+            : status === "PENDING"
+            ? "Waiting for all participants to complete their survey."
             : "Your report is being generated. This might take a few moments. Please don't refresh the page."}
         </p>
       </CardContent>
@@ -109,7 +79,7 @@ const StatusIndicator = ({ status, error }: { status: string; error?: string | n
 );
 
 const ReportPage = () => {
-  const { view } = useParams<{ view: 'parent' | 'child' }>();
+  const { view } = useParams<{ view: "parent" | "child" }>();
   const { setTheme } = useTheme();
   const navigate = useNavigate();
   const { session, isSessionActive } = useSurveySession();
@@ -117,7 +87,7 @@ const ReportPage = () => {
   const [status, setStatus] = useState<string>("PENDING");
   const [report, setReport] = useState<ReportContent | null>(null);
   const [error, setError] = useState<string | null>(null);
-  
+
   useEffect(() => {
     if (view === "child") setTheme("child");
     else setTheme("parent");
@@ -129,42 +99,62 @@ const ReportPage = () => {
       return;
     }
 
-    const pollReport = async () => {
-      try {
-        const data = await getReport(session.surveySessionId!);
+    const sessionId = session.surveySessionId;
+
+    // 1. Initial fetch to get current status
+    getReport(sessionId)
+      .then((data) => {
         setStatus(data.status);
+        if (data.status === "COMPLETED") setReport(data.report);
+        if (data.status === "FAILED") setError("Failed to generate the report. Please try again later.");
+      })
+      .catch(() => setError("An error occurred while fetching the report."));
 
-        if (data.status === 'COMPLETED') {
-          setReport(data.report);
-        } else if (data.status === 'FAILED') {
-          setError("Failed to generate the report. Please try again later.");
-        } else {
-          // If still pending or processing, poll again after a delay
-          setTimeout(pollReport, 5000); // Poll every 5 seconds
+    // 2. Subscribe to Realtime updates on this session row
+    const channel = supabase
+      .channel(`report-status-${sessionId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "survey_sessions",
+          filter: `id=eq.${sessionId}`,
+        },
+        async (payload) => {
+          const newStatus = payload.new.status as string;
+          setStatus(newStatus);
+
+          if (newStatus === "COMPLETED") {
+            try {
+              const data = await getReport(sessionId);
+              setReport(data.report);
+            } catch {
+              setError("Report completed but failed to load. Please refresh.");
+            }
+          } else if (newStatus === "FAILED") {
+            setError("Failed to generate the report. Please try again later.");
+          }
         }
-      } catch (err) {
-        setError("An error occurred while fetching the report.");
-      }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
     };
-
-    pollReport();
   }, [isSessionActive, session.surveySessionId]);
-
 
   if (error) {
     return <StatusIndicator status="FAILED" error={error} />;
   }
-  
-  if (status !== 'COMPLETED' || !report) {
+
+  if (status !== "COMPLETED" || !report) {
     return <StatusIndicator status={status} />;
   }
-  
-  // Prepare data for charts
-  const radarChartData = Object.entries(report.visualizedData.radarChart).map(([subject, value]) => ({
-    subject,
-    value,
-    fullMark: 10,
-  }));
+
+  const radarChartData = Object.entries(report.visualizedData.radarChart).map(
+    ([subject, value]) => ({ subject, value, fullMark: 10 })
+  );
 
   const chartConfig = {
     value: { label: "Score", color: "var(--color-primary)" },
@@ -180,9 +170,7 @@ const ReportPage = () => {
               A comprehensive look at the assessment results.
             </p>
           </div>
-          <div className="flex gap-2">
-            <Button onClick={() => navigate("/")}>Back to Home</Button>
-          </div>
+          <Button onClick={() => navigate("/")}>Back to Home</Button>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
@@ -209,12 +197,18 @@ const ReportPage = () => {
                   <PolarAngleAxis dataKey="subject" />
                   <PolarRadiusAxis />
                   <ChartTooltip content={<ChartTooltipContent />} />
-                  <Radar name="Score" dataKey="value" stroke="var(--color-primary)" fill="var(--color-primary)" fillOpacity={0.6} />
+                  <Radar
+                    name="Score"
+                    dataKey="value"
+                    stroke="var(--color-primary)"
+                    fill="var(--color-primary)"
+                    fillOpacity={0.6}
+                  />
                 </RadarChart>
               </ChartContainer>
             </CardContent>
           </Card>
-          
+
           <Card className="lg:col-span-3">
             <CardHeader>
               <CardTitle>Key Differences in Perspective</CardTitle>
@@ -239,7 +233,9 @@ const ReportPage = () => {
               <p>{report.depthAndBreadthEvaluation.summary}</p>
               {report.depthAndBreadthEvaluation.traits.map((trait, index) => (
                 <div key={index}>
-                  <h3 className="font-semibold">{trait.trait}: <span className="text-primary">{trait.level}</span></h3>
+                  <h3 className="font-semibold">
+                    {trait.trait}: <span className="text-primary">{trait.level}</span>
+                  </h3>
                   <p className="text-muted-foreground text-sm">{trait.evidence}</p>
                 </div>
               ))}
@@ -248,7 +244,7 @@ const ReportPage = () => {
 
           <Card className="lg:col-span-3">
             <CardHeader>
-                <CardTitle>Parenting Guidance</CardTitle>
+              <CardTitle>Parenting Guidance</CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
               {report.parentingGuidance.map((guidance, index) => (

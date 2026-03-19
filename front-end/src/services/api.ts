@@ -84,7 +84,8 @@ export const submitAnswers = async (
  */
 export const getReport = async (sessionId: string) => {
   const response = await fetch(
-    `${API_BASE_URL}/survey-sessions/${sessionId}/report`
+    `${API_BASE_URL}/survey-sessions/${sessionId}/report`,
+    { cache: 'no-store' }
   );
   return handleResponse(response);
 };

@@ -1,46 +1,104 @@
-import prisma from '../config/prisma';
-import { Report, SurveySessionStatus, Participant, Answer, Role } from '@prisma/client';
+import { supabase } from '../config/supabase';
+import type { Tables, Enums } from '../types/database';
 import { getAiAnalysis } from './gemini.service';
+import { getEmbedding } from './embedding.service';
+
+type Report = Tables<'reports'>;
+type Participant = Tables<'participants'>;
+type Answer = Tables<'answers'>;
+type SessionStatus = Enums<'session_status'>;
+
+// Explicit type for nested query result — avoids `as any`
+type ParticipantWithAnswers = Participant & { answers: Answer[] };
+type SessionWithParticipants = { participants: ParticipantWithAnswers[] };
 
 /**
- * Fetches the report for a given survey session.
- * This also checks the session's status to inform the client if the report is still being processed.
- *
- * @param sessionId - The ID of the survey session.
- * @returns An object containing the session status and the report (if available).
+ * Fetches the report status and content for a given session.
  */
 export const getReportBySessionId = async (
     sessionId: string
-): Promise<{ status: SurveySessionStatus; report: Report | null }> => {
-    const session = await prisma.surveySession.findUnique({
-        where: { id: sessionId },
-        include: {
-            report: true,
-        },
-    });
+): Promise<{ status: SessionStatus; report: Report | null }> => {
+    const { data: session, error } = await supabase
+        .from('survey_sessions')
+        .select('status')
+        .eq('id', sessionId)
+        .single();
 
-    if (!session) {
+    if (error || !session) {
         throw new Error('Survey session not found.');
     }
 
+    // Fetch report separately to avoid join issues
+    const { data: report } = await supabase
+        .from('reports')
+        .select('*')
+        .eq('survey_session_id', sessionId)
+        .maybeSingle();
+
     return {
-        status: session.status,
-        report: session.report,
+        status: session.status as SessionStatus,
+        report: report ?? null,
     };
 };
 
-// --- Prompt Engineering ---
-const createAnalysisPrompt = (parent: Participant & { answers: Answer[] }, child: Participant & { answers: Answer[] }): string => {
-    const formatAnswers = (participant: Participant & { answers: Answer[] }) => {
-        return participant.answers.map(a => `- ${a.questionId}: ${a.answer}`).join('\n');
-    };
+// --- RAG: Retrieve relevant psychological knowledge ---
 
-    const parentAnswers = formatAnswers(parent);
-    const childAnswers = formatAnswers(child);
+const getRelevantKnowledge = async (
+    parent: Participant & { answers: Answer[] },
+    child: Participant & { answers: Answer[] }
+): Promise<string[]> => {
+    try {
+        const queryText = [
+            `Child: age ${child.age}, gender ${child.gender}.`,
+            child.answers.map((a) => `${a.question_id}: ${a.answer}`).join('. '),
+            `Parent perspective: ${parent.answers.map((a) => `${a.question_id}: ${a.answer}`).join('. ')}`,
+        ].join(' ');
+
+        const embedding = await getEmbedding(queryText);
+
+        const { data: chunks, error } = await supabase.rpc('match_knowledge', {
+            query_embedding: embedding,
+            match_count: 5,
+        });
+
+        if (error || !chunks) {
+            console.warn('[RAG] match_knowledge returned error:', error?.message);
+            return [];
+        }
+
+        return chunks.map((c) => `[${c.source}] ${c.content}`);
+    } catch (err) {
+        // Gracefully degrade — report still generates even if RAG fails
+        console.warn('[RAG] Failed to retrieve knowledge chunks, continuing without RAG:', err);
+        return [];
+    }
+};
+
+// --- Prompt Engineering ---
+
+const createAnalysisPrompt = (
+    parent: Participant & { answers: Answer[] },
+    child: Participant & { answers: Answer[] },
+    knowledgeChunks: string[]
+): string => {
+    const formatAnswers = (p: Participant & { answers: Answer[] }) =>
+        p.answers.map((a) => `- ${a.question_id}: ${a.answer}`).join('\n');
+
+    const knowledgeSection =
+        knowledgeChunks.length > 0
+            ? `
+# RELEVANT PSYCHOLOGICAL KNOWLEDGE
+The following evidence-based knowledge is relevant to this case. Use it to inform and ground your analysis:
+
+${knowledgeChunks.map((c, i) => `${i + 1}. ${c}`).join('\n\n')}
+
+---`
+            : '';
 
     return `
 # ROLE & MISSION
 You are an expert child psychologist. Your mission is to perform a multi-perspective analysis based on survey answers from a parent and their child. You must identify consistencies, discrepancies, and underlying psychological traits to generate a comprehensive, structured report in JSON format.
+${knowledgeSection}
 
 # INPUT DATA
 Here is the data collected from the survey:
@@ -50,7 +108,7 @@ Here is the data collected from the survey:
 - Gender: ${child.gender}
 
 ### Child's Answers
-${childAnswers}
+${formatAnswers(child)}
 
 ---
 
@@ -59,7 +117,7 @@ ${childAnswers}
 - Gender: ${parent.gender}
 
 ### Parent's Answers (about the child)
-${parentAnswers}
+${formatAnswers(parent)}
 
 # ANALYSIS & OUTPUT REQUIREMENTS
 Based on the data, you MUST perform the following analysis and structure your entire response as a single, valid JSON object.
@@ -96,10 +154,6 @@ Your final output MUST be a single JSON object with the following structure. Do 
     {
       "area": "Communication",
       "advice": "Create a dedicated, distraction-free time to talk with your child daily. Use open-ended questions to encourage them to share more about their feelings."
-    },
-    {
-      "area": "Building Confidence",
-      "advice": "Acknowledge and praise your child's efforts, not just their achievements. Encourage them to pursue hobbies where they can experience mastery and success."
     }
   ],
   "visualizedData": {
@@ -116,98 +170,91 @@ Your final output MUST be a single JSON object with the following structure. Do 
 `;
 };
 
-
 /**
- * Generates a comprehensive psychological report based on the collected survey data.
- * This function is triggered automatically when all participants have completed the survey.
- *
- * NOTE: This is the placeholder for the core AI logic.
- *
- * @param sessionId - The ID of the survey session to generate a report for.
+ * Generates a psychological report for a completed survey session.
+ * Triggered automatically when all participants have submitted their answers.
  */
 export const generateReport = async (sessionId: string): Promise<void> => {
     console.log(`[ReportService] Starting report generation for session: ${sessionId}`);
     const MAX_RETRIES = 3;
 
     try {
-        await prisma.surveySession.update({
-            where: { id: sessionId },
-            data: { status: 'PROCESSING' },
-        });
+        await supabase
+            .from('survey_sessions')
+            .update({ status: 'PROCESSING' })
+            .eq('id', sessionId);
 
-        const session = await prisma.surveySession.findUnique({
-            where: { id: sessionId },
-            include: {
-                participants: {
-                    include: {
-                        answers: true,
-                    },
-                },
-            },
-        });
+        // Fetch session with participants and their answers
+        const { data: session, error: sessionError } = await supabase
+            .from('survey_sessions')
+            .select('*, participants(*, answers(*))')
+            .eq('id', sessionId)
+            .single();
 
-        if (!session || session.participants.length < 2) {
+        if (sessionError || !session) {
+            throw new Error('Session not found.');
+        }
+
+        const participants = (session as unknown as SessionWithParticipants).participants;
+
+        if (participants.length < 2) {
             throw new Error('Session is not ready for report generation.');
         }
 
-        const parent = session.participants.find(p => p.role === 'Parent');
-        const child = session.participants.find(p => p.role === 'Child');
+        const parent = participants.find((p) => p.role === 'Parent');
+        const child = participants.find((p) => p.role === 'Child');
 
         if (!parent || !child) {
             throw new Error('Session must have one Parent and one Child.');
         }
 
-        let prompt = createAnalysisPrompt(parent, child);
-        let lastError: any = null;
+        // RAG: retrieve relevant knowledge before building the prompt
+        console.log(`[ReportService] Retrieving relevant knowledge via RAG...`);
+        const knowledgeChunks = await getRelevantKnowledge(parent, child);
+        console.log(`[ReportService] Retrieved ${knowledgeChunks.length} knowledge chunk(s).`);
+
+        let prompt = createAnalysisPrompt(parent, child, knowledgeChunks);
+        let lastError: unknown = null;
 
         for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
             try {
                 console.log(`[ReportService] AI analysis attempt ${attempt}/${MAX_RETRIES} for session ${sessionId}`);
 
-                // --- DETAILED LOGGING FOR DEMONSTRATION ---
-                console.log("\n\n" + "=".repeat(80));
-                console.log("==========     SENDING PROMPT TO GEMINI AI     ==========");
-                console.log("=".repeat(80));
-                console.log(prompt);
-                console.log("=".repeat(80));
-                console.log("==========           END OF PROMPT           ==========");
-                console.log("=".repeat(80) + "\n\n");
-                // --- END OF DETAILED LOGGING ---
-
                 const aiResponseJson = await getAiAnalysis(prompt);
 
-                await prisma.report.create({
-                    data: {
-                        surveySessionId: sessionId,
-                        content: aiResponseJson,
-                    },
-                });
+                const { error: insertError } = await supabase
+                    .from('reports')
+                    .insert({
+                        survey_session_id: sessionId,
+                        content: aiResponseJson as Record<string, unknown>,
+                    });
 
-                await prisma.surveySession.update({
-                    where: { id: sessionId },
-                    data: { status: 'COMPLETED' },
-                });
+                if (insertError) {
+                    throw new Error(`Failed to save report: ${insertError.message}`);
+                }
 
-                console.log(`[ReportService] Successfully generated and saved report for session: ${sessionId}`);
-                return; // Success, exit the function
+                await supabase
+                    .from('survey_sessions')
+                    .update({ status: 'COMPLETED' })
+                    .eq('id', sessionId);
+
+                console.log(`[ReportService] Successfully generated report for session: ${sessionId}`);
+                return;
             } catch (error) {
                 lastError = error;
-                console.warn(`[ReportService] Attempt ${attempt} failed for session ${sessionId}:`, error);
+                console.warn(`[ReportService] Attempt ${attempt} failed:`, error);
                 if (attempt < MAX_RETRIES) {
-                    // Create a corrective prompt for the next attempt
-                    prompt += `\n\n---\n\nATTENTION: Your previous response failed with the error: "${(error as Error).message}". You MUST ensure your entire output is a single, valid, complete JSON object that adheres strictly to the required schema. Please try again.`;
+                    prompt += `\n\n---\n\nATTENTION: Your previous response failed with the error: "${(error as Error).message}". You MUST ensure your entire output is a single, valid, complete JSON object. Please try again.`;
                 }
             }
         }
 
-        // If all retries failed
-        throw new Error(`AI analysis failed after ${MAX_RETRIES} attempts. Last error: ${lastError.message}`);
-
+        throw new Error(`AI analysis failed after ${MAX_RETRIES} attempts. Last error: ${(lastError as Error).message}`);
     } catch (error) {
         console.error(`[ReportService] Failed to generate report for session ${sessionId}:`, error);
-        await prisma.surveySession.update({
-            where: { id: sessionId },
-            data: { status: 'FAILED' },
-        });
+        await supabase
+            .from('survey_sessions')
+            .update({ status: 'FAILED' })
+            .eq('id', sessionId);
     }
 };

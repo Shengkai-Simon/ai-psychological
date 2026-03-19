@@ -3,3 +3,7 @@ node_modules
 .env
 
 /generated/prisma
+/.idea/.gitignore
+/.idea/mcp-service.iml
+/.idea/modules.xml
+/.idea/vcs.xml
